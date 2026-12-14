@@ -673,6 +673,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             lanes.staging
         };
         backlog::limit(staging);
+        backlog::workers(started + burst_started);
         tracing::info!(
             workers = started,
             requested = workers,
@@ -770,6 +771,8 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         };
         drop(lanes);
         stats::started(job.queued);
+        let waited = job.queued.elapsed();
+        let running = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -791,6 +794,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
+        backlog::ran(waited, running.elapsed());
         backlog::report();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
@@ -1750,7 +1754,13 @@ fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
+    if request.options & MEMORY_SOURCE != 0 {
+        return stats::timed(Phase::Read, || read_from(request, out));
+    }
+    let reading = std::time::Instant::now();
+    let result = stats::timed(Phase::Read, || read_from(request, out));
+    backlog::disk(reading.elapsed(), out.len());
+    result
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {

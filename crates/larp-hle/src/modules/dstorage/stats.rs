@@ -47,13 +47,18 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// When a request or status entry was submitted: kept in release builds
+    /// too, for the queue wait in the `dstorage: backlog` line.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(std::time::Instant);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(std::time::Instant::now())
+        }
+
+        pub(crate) fn elapsed(&self) -> std::time::Duration {
+            self.0.elapsed()
         }
     }
 
@@ -87,6 +92,10 @@ mod on {
     impl Stamp {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
+        }
+
+        pub(crate) fn elapsed(&self) -> std::time::Duration {
+            self.0.elapsed()
         }
     }
 

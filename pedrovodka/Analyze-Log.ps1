@@ -100,6 +100,8 @@ function New-Bucket {
         CauseMs = @{}
         Card = $null; Budget = $null; Level = 0
         Reads = 0; Burst = 0; Waits = 0; PeakQueued = 0; PeakStaged = 0; Staging = $null; Backlog = 0
+        Timed = 0; WaitMsSum = 0.0; WaitMax = 0.0; SlowWaits = 0; RunMsSum = 0.0; RunMax = 0.0
+        DiskReads = 0; DiskMb = 0; DiskMsSum = 0.0; DiskMax = 0.0; BusySum = 0.0
         Cpu = @{}; CpuLines = 0
         Seconds = 0.0
     }
@@ -136,6 +138,22 @@ function Add-Line($Bucket, [string]$Line) {
         $Bucket.PeakQueued = [math]::Max($Bucket.PeakQueued, [double](Get-Field $Line 'peak_queued'))
         $Bucket.PeakStaged = [math]::Max($Bucket.PeakStaged, [double](Get-Field $Line 'peak_staged_mb'))
         $Bucket.Staging = Get-Field $Line 'staging_mb'
+        $waitAvg = Get-Field $Line 'wait_avg_ms'
+        if ($null -ne $waitAvg) {
+            $reads = [double](Get-Field $Line 'reads')
+            $diskReads = [double](Get-Field $Line 'disk_reads')
+            $Bucket.Timed++
+            $Bucket.WaitMsSum += $waitAvg * $reads
+            $Bucket.WaitMax = [math]::Max($Bucket.WaitMax, [double](Get-Field $Line 'wait_max_ms'))
+            $Bucket.SlowWaits += [double](Get-Field $Line 'waits_over_100ms')
+            $Bucket.RunMsSum += [double](Get-Field $Line 'run_avg_ms') * $reads
+            $Bucket.RunMax = [math]::Max($Bucket.RunMax, [double](Get-Field $Line 'run_max_ms'))
+            $Bucket.DiskReads += $diskReads
+            $Bucket.DiskMb += [double](Get-Field $Line 'disk_mb')
+            $Bucket.DiskMsSum += [double](Get-Field $Line 'disk_avg_ms') * $diskReads
+            $Bucket.DiskMax = [math]::Max($Bucket.DiskMax, [double](Get-Field $Line 'disk_max_ms'))
+            $Bucket.BusySum += [double](Get-Field $Line 'busy_pct')
+        }
     } elseif ($Line -match 'pedrovodka: cpu') {
         $Bucket.CpuLines++
         foreach ($name in @('cores') + $groups) {
@@ -213,6 +231,12 @@ function Get-Rows($Bucket) {
         $rows['Streaming: leituras (extras)'] = '{0} ({1})' -f (Format-Number $Bucket.Reads '0'), (Format-Number $Bucket.Burst '0')
         $rows['Streaming: esperas por buffer'] = Format-Number $Bucket.Waits '0'
         $rows['Streaming: pico fila / buffer'] = '{0} leituras / {1} de {2} MB' -f (Format-Number $Bucket.PeakQueued '0'), (Format-Number $Bucket.PeakStaged '0'), (Format-Number $Bucket.Staging '0')
+        if ($Bucket.Timed -gt 0) {
+            $reads = [math]::Max($Bucket.Reads, 1)
+            $rows['Streaming: espera na fila (ms)'] = 'media {0}, max {1}, acima de 100 ms: {2}' -f (Format-Number ($Bucket.WaitMsSum / $reads) '0.00'), (Format-Number $Bucket.WaitMax), (Format-Number $Bucket.SlowWaits '0')
+            $rows['Streaming: execucao (ms)'] = 'media {0}, max {1}; leitores ocupados {2}%' -f (Format-Number ($Bucket.RunMsSum / $reads) '0.00'), (Format-Number $Bucket.RunMax), (Format-Number ($Bucket.BusySum / $Bucket.Timed) '0')
+            $rows['Streaming: disco (SSD)'] = '{0} leituras, {1} MB; media {2} ms, max {3} ms' -f (Format-Number $Bucket.DiskReads '0'), (Format-Number $Bucket.DiskMb '0'), (Format-Number ($Bucket.DiskMsSum / [math]::Max($Bucket.DiskReads, 1)) '0.00'), (Format-Number $Bucket.DiskMax)
+        }
     } else {
         $rows['Streaming'] = '- (sem linhas dstorage: backlog)'
     }
