@@ -37,9 +37,8 @@ use windows_sys::Win32::System::Threading::{
     OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, MessageBeep,
-};
+use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
