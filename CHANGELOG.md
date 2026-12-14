@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased - Streaming fix for low-detail roads while driving
+
+### Streaming
+- Raise the DirectStorage staging limit from 32 MiB to 128 MiB on PCs with 12 GiB of RAM or more. Since v0.7.1, uncompressed file reads count their bounce buffer against this limit. Large uncompressed geometry reads could then fill it and hold back other reads, so the game's detail requests queued up while driving fast. Roads stayed low poly until the vehicle stopped. The title's own staging size still applies when it is larger. Set `LARP_DSTORAGE_STAGING_MB` (8 to 1024) to choose the limit yourself.
+- Run the overflow streaming workers on 6C/12T and smaller CPUs at normal priority. At below-normal priority they barely ran on CPU-bound systems, which is exactly when the backlog that wakes them builds up. Set `LARP_DSTORAGE_BURST_PRIORITY=below` to restore the v0.7.3 behavior.
+- Log a `dstorage: backlog` line every 10 seconds while reads run: reads started, overflow-worker reads, staging waits, peak queue depth and peak staging. Many staging waits or a high peak queue while driving show that streaming is falling behind. Set `LARP_DSTORAGE_BACKLOG_LOG=0` to hide the line.
+
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 
 **Upgrading from v0.7.2?** Keep your existing shader cache — v0.7.3 preserves all v0.7.2 CPU shader translations and cached pipelines with **zero full shader rebuild** (only the two guarded NVIDIA sun-tile compute pipelines compile once in milliseconds and stay cached).

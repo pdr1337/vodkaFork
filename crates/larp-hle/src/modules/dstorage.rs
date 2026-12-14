@@ -33,6 +33,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod backlog;
 mod inflate_cache;
 mod scratch;
 mod stats;
@@ -395,6 +396,53 @@ struct Scheduler {
 const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Host staging on PCs with at least `STAGING_LARGE_MIN_GIB` of RAM.
+///
+/// Since plain file reads count their bounce buffer against staging (v0.7.1,
+/// larpcity/larp #339), 32 MiB lets one or two large uncompressed geometry
+/// reads hold every other request back. While driving fast the title's
+/// level-of-detail requests then queue faster than they drain and nearby
+/// roads stay on their low-detail models until the vehicle stops. The bytes
+/// held are transient read buffers, so a larger window costs RAM only
+/// during bursts.
+const STAGING_LARGE: u64 = 128 << 20;
+const STAGING_LARGE_MIN_GIB: u64 = 12;
+/// Bounds of `LARP_DSTORAGE_STAGING_MB`.
+const STAGING_MIN_MB: u64 = 8;
+const STAGING_MAX_MB: u64 = 1024;
+
+/// The host's staging limit and whether the user set it: `LARP_DSTORAGE_STAGING_MB`
+/// when it parses (clamped to 8..=1024 MiB), else by physical RAM (`STAGING`
+/// below 12 GiB or when unknown).
+fn staging_for(asked: Option<&str>, ram_gib: Option<u64>) -> (u64, bool) {
+    if let Some(mb) = asked.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return (mb.clamp(STAGING_MIN_MB, STAGING_MAX_MB) << 20, true);
+    }
+    match ram_gib {
+        Some(gb) if gb >= STAGING_LARGE_MIN_GIB => (STAGING_LARGE, false),
+        _ => (STAGING, false),
+    }
+}
+
+/// The limit in force when the title asks for `title` bytes of staging. The
+/// title sizes staging for the console, whose plain reads need none; the
+/// host's limit is a floor under it. A user's explicit limit wins over both.
+fn effective_staging(title: u64, host: (u64, bool)) -> u64 {
+    match host {
+        (limit, true) => limit,
+        (floor, false) => title.max(floor),
+    }
+}
+
+/// [`staging_for`] for this process, read once.
+fn host_staging() -> (u64, bool) {
+    static HOST: OnceLock<(u64, bool)> = OnceLock::new();
+    *HOST.get_or_init(|| {
+        let asked = std::env::var("LARP_DSTORAGE_STAGING_MB").ok();
+        staging_for(asked.as_deref(), total_ram_gib())
+    })
+}
+
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start_read` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -516,10 +564,11 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     }
 }
 
-/// Low-priority overflow workers on smaller non-hybrid CPUs (<=12 threads,
-/// e.g. 6C/12T) where `streaming_workers` caps primary workers to 2. They stay
-/// asleep during light streaming and wake at `BELOW_NORMAL` priority during
-/// cold-driving bursts or when High/Realtime lanes wait behind busy primaries.
+/// Overflow workers on smaller non-hybrid CPUs (<=12 threads, e.g. 6C/12T)
+/// where `streaming_workers` caps primary workers to 2. They stay asleep
+/// during light streaming and wake during cold-driving bursts or when
+/// High/Realtime lanes wait behind busy primaries, at the priority
+/// [`burst_priority`] gives them.
 fn burst_workers_for(base: usize, primary: usize, ecores: usize) -> usize {
     if ecores >= 4 {
         0
@@ -535,6 +584,24 @@ fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i3
     let opt_in = ["match", "above", "1", "on"];
     if asked.map(str::trim).is_some_and(|v| opt_in.iter().any(|s| v.eq_ignore_ascii_case(s))) {
         translators().max(0)
+    } else {
+        0
+    }
+}
+
+/// Burst workers' thread priority: normal by default, `BELOW_NORMAL` (-1)
+/// with `LARP_DSTORAGE_BURST_PRIORITY=below` (the v0.7.3 behavior).
+///
+/// They only wake when reads back up, which is when they are needed most:
+/// at below-normal priority on a CPU-bound 6C/12T host (list translators and
+/// title workers keep every core busy) they barely ran, so the backlog that
+/// woke them kept growing while driving and level-of-detail data arrived only
+/// after the vehicle stopped.
+#[cfg(any(windows, test))]
+fn burst_priority(asked: Option<&str>) -> i32 {
+    let below = ["below", "low", "-1"];
+    if asked.map(str::trim).is_some_and(|v| below.iter().any(|s| v.eq_ignore_ascii_case(s))) {
+        -1
     } else {
         0
     }
@@ -568,7 +635,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 next_id: 0,
                 next_seq: 0,
                 staged: 0,
-                staging: STAGING,
+                staging: effective_staging(STAGING, host_staging()),
                 starved: false,
                 clock: [0; 4],
                 now: 0,
@@ -599,15 +666,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
             std::thread::Builder::new().name(name).spawn(move || work(scheduler, helper)).is_ok()
         })?;
-        {
+        let staging = {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
             lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
-        }
+            lanes.staging
+        };
+        backlog::limit(staging);
         tracing::info!(
             workers = started,
             requested = workers,
             burst = burst_started,
+            staging_mb = staging >> 20,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -621,7 +691,17 @@ impl Scheduler {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_staging(&self, size: u64) {
+    fn set_staging(&self, asked: u64) {
+        let host = host_staging();
+        let size = effective_staging(asked, host);
+        tracing::info!(
+            title_mb = asked >> 20,
+            host_mb = host.0 >> 20,
+            explicit = host.1,
+            effective_mb = size >> 20,
+            "dstorage: staging limit (LARP_DSTORAGE_STAGING_MB sets it)"
+        );
+        backlog::limit(size);
         let mut lanes = self.lock();
         let previous = std::mem::replace(&mut lanes.staging, size);
         if size > previous {
@@ -656,17 +736,19 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-/// `burst` workers run at below-normal priority and only wake under backlog or
-/// high-priority contention so light streaming keeps primary-only CPU usage.
+/// `burst` workers only wake under backlog or high-priority contention so
+/// light streaming keeps primary-only CPU usage ([`burst_priority`]).
 fn work(scheduler: &'static Scheduler, burst: bool) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
         let priority = if burst {
-            THREAD_PRIORITY_BELOW_NORMAL
+            static BURST: OnceLock<i32> = OnceLock::new();
+            *BURST.get_or_init(|| {
+                let asked = std::env::var("LARP_DSTORAGE_BURST_PRIORITY").ok();
+                burst_priority(asked.as_deref())
+            })
         } else {
             static PRIORITY: OnceLock<i32> = OnceLock::new();
             *PRIORITY.get_or_init(|| {
@@ -709,6 +791,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
+        backlog::report();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         scheduler.wake_staging(&mut lanes);
@@ -801,6 +884,7 @@ impl Lanes {
                 }
                 self.starved = true;
                 stats::refused();
+                backlog::staging_wait();
                 return None;
             };
 
@@ -826,6 +910,7 @@ impl Lanes {
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        backlog::started(burst, self.staged);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -895,7 +980,9 @@ impl Lanes {
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        let queued = self.lanes.values().map(|l| l.reads.len()).sum();
+        stats::depth(queued);
+        backlog::queued(queued);
     }
 }
 
@@ -1800,6 +1887,40 @@ mod queue_tests {
                 assert_eq!(worker_priority(Some(asked), || translators), translators.max(0));
             }
         }
+    }
+
+    #[test]
+    fn burst_priority_is_normal_unless_asked_below() {
+        for asked in [None, Some(""), Some("normal"), Some("0"), Some("unknown")] {
+            assert_eq!(burst_priority(asked), 0);
+        }
+        for asked in ["below", " BELOW ", "low", "-1"] {
+            assert_eq!(burst_priority(Some(asked)), -1);
+        }
+    }
+
+    #[test]
+    fn staging_follows_ram_unless_set() {
+        assert_eq!(staging_for(None, None), (STAGING, false));
+        assert_eq!(staging_for(None, Some(8)), (STAGING, false));
+        assert_eq!(staging_for(None, Some(11)), (STAGING, false));
+        // A 16 GB PC reports 15 GiB of physical memory.
+        assert_eq!(staging_for(None, Some(15)), (STAGING_LARGE, false));
+        assert_eq!(staging_for(None, Some(64)), (STAGING_LARGE, false));
+        assert_eq!(staging_for(Some("not a number"), Some(64)), (STAGING_LARGE, false));
+        assert_eq!(staging_for(Some(" 64 "), Some(4)), (64 << 20, true));
+        assert_eq!(staging_for(Some("1"), None), (STAGING_MIN_MB << 20, true));
+        assert_eq!(staging_for(Some("99999"), None), (STAGING_MAX_MB << 20, true));
+    }
+
+    #[test]
+    fn the_host_staging_is_a_floor_under_the_title_unless_set() {
+        let floor = (STAGING_LARGE, false);
+        assert_eq!(effective_staging(STAGING, floor), STAGING_LARGE);
+        assert_eq!(effective_staging(256 << 20, floor), 256 << 20);
+        let explicit = (16 << 20, true);
+        assert_eq!(effective_staging(STAGING, explicit), 16 << 20);
+        assert_eq!(effective_staging(256 << 20, explicit), 16 << 20);
     }
 
     /// A mip buffer's destination is written whole: what the request does
