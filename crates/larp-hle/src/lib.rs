@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+// PedroVodka: F11 test-run markers and CPU use by thread group in the log.
+pub mod bench;
 pub mod firstperson;
 mod host;
 pub mod modules;

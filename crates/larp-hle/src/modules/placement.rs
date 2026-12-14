@@ -408,6 +408,7 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run and sets the console's floating-point mode. Called first by such a thread.
 pub fn title_thread() {
+    crate::bench::note_title_thread();
     console_float_mode();
     bind(current_thread(), Side::Title);
 }
@@ -514,6 +515,9 @@ pub extern "system" fn CreateThread(
     let bind_before_start = bound_to().is_some();
     let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
+    if !thread.is_null() {
+        crate::bench::note_title_handle(thread);
+    }
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
             // SAFETY: Windows did not create a thread to take ownership.

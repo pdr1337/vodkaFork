@@ -14,10 +14,10 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'release = fat LTO como o oficial (lento); fast = thin LTO, compila bem mais rápido, para testes'
+        description: 'release = fat LTO como o oficial; fast = thin LTO, compila mais rapido; diag = release com estatisticas de diagnostico (mais lento no jogo, so para investigar)'
         type: choice
         default: release
-        options: [release, fast]
+        options: [release, fast, diag]
 
 permissions:
   contents: read
@@ -38,8 +38,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: pedrovodka-test
-      - name: dstorage unit tests
-        run: cargo test --locked -p larp-hle --lib dstorage
+      - name: dstorage and bench unit tests
+        run: |
+          cargo test --locked -p larp-hle --lib dstorage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-hle --lib bench::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build:
     name: vodka.exe
@@ -69,10 +73,18 @@ jobs:
           }
           $buildId = '{0}-{1}' -f $env:SHA.Substring(0, 12), (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
           $env:VODKA_BUILD_ID = $buildId
-          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          if ($env:PROFILE -eq 'diag') {
+            # The diag profile inherits release (fat LTO); its own folder.
+            $env:CARGO_PROFILE_DIAG_LTO = 'fat'
+            $env:CARGO_PROFILE_DIAG_CODEGEN_UNITS = '1'
+            cargo build --profile diag --features diagnostics --locked -p larp --target x86_64-pc-windows-msvc
+            $exe = 'target\x86_64-pc-windows-msvc\diag\vodka.exe'
+          } else {
+            cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+            $exe = 'target\x86_64-pc-windows-msvc\release\vodka.exe'
+          }
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 
-          $exe = 'target\x86_64-pc-windows-msvc\release\vodka.exe'
           $bytes = [IO.File]::ReadAllBytes($exe)
           $text = [Text.Encoding]::ASCII.GetString($bytes)
           if (-not $text.Contains("VODKA-BUILD-ID:$buildId;")) { throw "vodka.exe does not carry build ID $buildId" }
