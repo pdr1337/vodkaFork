@@ -73,6 +73,19 @@ jobs:
           }
           $buildId = '{0}-{1}' -f $env:SHA.Substring(0, 12), (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
           $env:VODKA_BUILD_ID = $buildId
+          # Pipeline epoch: git tree hashes of what can change a host pipeline's
+          # description. Same epoch = the warm manifest carries over between builds,
+          # so installing a build that changed only other code skips the ~45 min
+          # pass over every pipeline (crates/larp-gpu/src/pipeline/manifest.rs).
+          $parts = foreach ($path in 'crates/larp-gpu', 'crates/larp-shader', 'crates/larp-core', 'crates/larp-pipeline', 'apps/larp', 'shaders', 'Cargo.lock', 'rust-toolchain.toml') {
+            $object = git rev-parse "HEAD:$path"
+            if ($LASTEXITCODE -ne 0) { throw "git rev-parse HEAD:$path failed" }
+            "$path=$object"
+          }
+          $sha = [Security.Cryptography.SHA256]::Create()
+          $epoch = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
+          $env:VODKA_PIPELINE_EPOCH = $epoch
+          "PIPELINE_EPOCH=$epoch" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           if ($env:PROFILE -eq 'diag') {
             # The diag profile inherits release (fat LTO); its own folder.
             $env:CARGO_PROFILE_DIAG_LTO = 'fat'
@@ -97,6 +110,7 @@ jobs:
             "commit   $env:SHA"
             "build    $buildId"
             "profile  $env:PROFILE"
+            "epoch    $epoch"
             "sha256   $hash"
           ) | Set-Content -Encoding utf8 dist\PEDROVODKA-BUILD.txt
           Get-Content dist\PEDROVODKA-BUILD.txt

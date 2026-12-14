@@ -654,7 +654,7 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
+    let exe = match build_identity() {
         Ok(exe) => exe,
         Err(e) => {
             tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
@@ -715,6 +715,36 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         }
     }
     *hash.finalize().as_bytes()
+}
+
+/// PedroVodka: the pipeline epoch this build was given (`VODKA_PIPELINE_EPOCH`
+/// at compile time). The PedroVodka workflow sets it from git's tree hashes of
+/// everything that can change how a title pipeline becomes a host pipeline
+/// (`crates/larp-gpu`, `crates/larp-shader`, `crates/larp-core`,
+/// `crates/larp-pipeline`, `apps/larp`, `shaders/`, `Cargo.lock` and the
+/// toolchain; a diagnostics build is told apart by [`Parts`]). Builds that share it
+/// describe pipelines alike, so the manifest carries across them: a build
+/// that changed only streaming or input code skips the ~45 minute pass a new
+/// executable otherwise makes over every listed pipeline. Builds without it
+/// (the official ones, local builds) key the manifest by the executable.
+const PIPELINE_EPOCH: Option<&str> = option_env!("VODKA_PIPELINE_EPOCH");
+
+/// [`Parts::exe`]: the pipeline epoch's hash when the build has one, else the
+/// executable's.
+fn build_identity() -> io::Result<[u8; 32]> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    match PIPELINE_EPOCH.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(epoch) => {
+            SAID.call_once(|| {
+                tracing::info!(epoch, "pipeline warm manifest: keyed by the PedroVodka pipeline epoch, not the executable");
+            });
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"pedrovodka pipeline epoch\0");
+            hash.update(epoch.as_bytes());
+            Ok(*hash.finalize().as_bytes())
+        }
+        None => exe_hash(),
+    }
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {

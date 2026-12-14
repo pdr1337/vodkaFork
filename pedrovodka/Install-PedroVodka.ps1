@@ -111,6 +111,22 @@ if ($Build) {
     $source = if (Test-Path -LiteralPath $Build -PathType Container) { Join-Path $Build 'vodka.exe' } else { $Build }
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "vodka.exe not found at '$source'." }
     $info = Join-Path (Split-Path -Parent $source) 'PEDROVODKA-BUILD.txt'
+    $installedInfo = Join-Path $Target 'PEDROVODKA-BUILD.txt'
+    $epochOf = {
+        param($File)
+        if (Test-Path -LiteralPath $File) {
+            $m = Select-String -LiteralPath $File -Pattern '^epoch\s+([0-9a-f]+)'
+            if ($m) { return $m.Matches[0].Groups[1].Value }
+        }
+        return $null
+    }
+    $oldEpoch = & $epochOf $installedInfo
+    $newEpoch = & $epochOf $info
+    if ($newEpoch -and $oldEpoch -eq $newEpoch) {
+        Write-Host 'Same pipeline epoch as the installed build: the game starts without the long pipeline pass.' -ForegroundColor Green
+    } else {
+        Write-Warning 'This build has a new pipeline epoch (or the installed one has none): the first start goes over every pipeline again (about 45 minutes). Later starts are quick.'
+    }
     if (Test-Path -LiteralPath $info) {
         $expected = (Select-String -LiteralPath $info -Pattern '^sha256\s+([0-9a-f]{64})').Matches.Groups[1].Value
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant()
