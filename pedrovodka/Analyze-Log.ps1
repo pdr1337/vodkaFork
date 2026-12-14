@@ -59,7 +59,12 @@ function Resolve-Log([string]$Path) {
 function Get-Sessions([string]$Path) {
     $sessions = New-Object System.Collections.Generic.List[object]
     $current = $null
-    foreach ($line in [IO.File]::ReadLines($Path)) {
+    # The launcher keeps its log open while the game runs: share it for reading.
+    $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
+    $all = New-Object System.Collections.Generic.List[string]
+    try { while ($null -ne ($l = $reader.ReadLine())) { $all.Add($l) } } finally { $reader.Dispose() }
+    foreach ($line in $all) {
         if ($line.StartsWith('[launcher] Play ') -and $line -notmatch '^\[launcher\] Play (finished|stopped|ended)') {
             $current = New-Object System.Collections.Generic.List[string]
             $sessions.Add($current)
