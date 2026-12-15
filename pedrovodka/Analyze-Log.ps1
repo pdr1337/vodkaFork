@@ -302,12 +302,12 @@ function Write-Summary([string]$Title, $BucketA, $BucketB) {
     Write-Host "== $Title ==" -ForegroundColor Cyan
     $rowsA = Get-Rows $BucketA
     if ($null -eq $BucketB) {
-        $rowsA.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Metrica = $_.Key; Valor = $_.Value } } | Format-Table -AutoSize -Wrap | Out-Host
+        $rowsA.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Metrica = $_.Key; Valor = $_.Value } } | Format-Table -AutoSize | Out-String -Width 400 | Out-Host
     } else {
         $rowsB = Get-Rows $BucketB
         $rowsA.Keys + @($rowsB.Keys | Where-Object { -not $rowsA.Contains($_) }) | ForEach-Object {
             [pscustomobject]@{ Metrica = $_; A = $rowsA[$_]; B = $rowsB[$_] }
-        } | Format-Table -AutoSize -Wrap | Out-Host
+        } | Format-Table -AutoSize | Out-String -Width 400 | Out-Host
     }
 }
 
