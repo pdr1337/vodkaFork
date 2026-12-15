@@ -103,6 +103,8 @@ function New-Bucket {
         Timed = 0; WaitMsSum = 0.0; WaitMax = 0.0; SlowWaits = 0; RunMsSum = 0.0; RunMax = 0.0
         DiskReads = 0; DiskMb = 0; DiskMsSum = 0.0; DiskMax = 0.0; BusySum = 0.0
         AheadReads = 0; AheadMb = 0; AheadMsSum = 0.0; AheadDropped = 0; AheadLines = 0
+        LockLines = 0; LockMs = 0.0; LockMax = 0.0; Checks = 0; CheckWaitMs = 0.0; CheckHeldMs = 0.0; CheckHeldMax = 0.0; CheckQueuedSum = 0.0
+        Boosts = 0; BoostedReads = 0
         Cpu = @{}; CpuLines = 0
         Seconds = 0.0
     }
@@ -162,6 +164,20 @@ function Add-Line($Bucket, [string]$Line) {
             $Bucket.AheadMb += [double](Get-Field $Line 'ahead_mb')
             $Bucket.AheadMsSum += [double](Get-Field $Line 'ahead_avg_ms') * $aheadReads
             $Bucket.AheadDropped += [double](Get-Field $Line 'ahead_dropped')
+        }
+        $lockMs = Get-Field $Line 'lock_wait_ms'
+        if ($null -ne $lockMs) {
+            $checks = [double](Get-Field $Line 'checks')
+            $Bucket.LockLines++
+            $Bucket.LockMs += $lockMs
+            $Bucket.LockMax = [math]::Max($Bucket.LockMax, [double](Get-Field $Line 'lock_wait_max_ms'))
+            $Bucket.Checks += $checks
+            $Bucket.CheckWaitMs += [double](Get-Field $Line 'check_wait_ms')
+            $Bucket.CheckHeldMs += [double](Get-Field $Line 'check_held_ms')
+            $Bucket.CheckHeldMax = [math]::Max($Bucket.CheckHeldMax, [double](Get-Field $Line 'check_held_max_ms'))
+            $Bucket.CheckQueuedSum += [double](Get-Field $Line 'check_queued_avg') * $checks
+            $Bucket.Boosts += [double](Get-Field $Line 'boosts')
+            $Bucket.BoostedReads += [double](Get-Field $Line 'boosted_reads')
         }
     } elseif ($Line -match 'pedrovodka: cpu') {
         $Bucket.CpuLines++
@@ -245,6 +261,12 @@ function Get-Rows($Bucket) {
             $rows['Streaming: espera na fila (ms)'] = 'media {0}, max {1}, acima de 100 ms: {2}' -f (Format-Number ($Bucket.WaitMsSum / $reads) '0.00'), (Format-Number $Bucket.WaitMax), (Format-Number $Bucket.SlowWaits '0')
             $rows['Streaming: execucao (ms)'] = 'media {0}, max {1}; leitores ocupados {2}%' -f (Format-Number ($Bucket.RunMsSum / $reads) '0.00'), (Format-Number $Bucket.RunMax), (Format-Number ($Bucket.BusySum / $Bucket.Timed) '0')
             $rows['Streaming: disco (SSD)'] = '{0} leituras, {1} MB; media {2} ms, max {3} ms' -f (Format-Number $Bucket.DiskReads '0'), (Format-Number $Bucket.DiskMb '0'), (Format-Number ($Bucket.DiskMsSum / [math]::Max($Bucket.DiskReads, 1)) '0.00'), (Format-Number $Bucket.DiskMax)
+        }
+        if ($Bucket.LockLines -gt 0) {
+            $seconds = [math]::Max($Bucket.LockLines * 10.0, 1.0)
+            $rows['Streaming: espera pela trava'] = '{0} ms por segundo (leitores somados), max {1} ms' -f (Format-Number ($Bucket.LockMs / $seconds) '0.0'), (Format-Number $Bucket.LockMax)
+            $rows['Streaming: conferencias da memoria'] = '{0}/s; seguram a trava {1} ms por segundo, max {2} ms; fila media {3}' -f (Format-Number ($Bucket.Checks / $seconds) '0'), (Format-Number ($Bucket.CheckHeldMs / $seconds) '0.0'), (Format-Number $Bucket.CheckHeldMax), (Format-Number ($Bucket.CheckQueuedSum / [math]::Max($Bucket.Checks, 1)) '0')
+            $rows['Streaming: prioridade adaptativa'] = '{0} subidas, {1} leituras com prioridade alta' -f (Format-Number $Bucket.Boosts '0'), (Format-Number $Bucket.BoostedReads '0')
         }
         if ($Bucket.AheadLines -gt 0) {
             $rows['Streaming: leitura antecipada'] = '{0} leituras, {1} MB; media {2} ms; descartadas {3}' -f (Format-Number $Bucket.AheadReads '0'), (Format-Number $Bucket.AheadMb '0'), (Format-Number ($Bucket.AheadMsSum / [math]::Max($Bucket.AheadReads, 1)) '0.00'), (Format-Number $Bucket.AheadDropped '0')

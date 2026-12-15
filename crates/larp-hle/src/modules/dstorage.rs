@@ -737,6 +737,96 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// The scheduler's lock for a worker, with the time it waited for it counted
+/// (`backlog`'s `lock_wait`): long waits mean the workers are held back by
+/// whoever else holds the lock (submits, the pager's in-flight checks).
+fn timed_lock(scheduler: &'static Scheduler) -> MutexGuard<'static, Lanes> {
+    let asked = std::time::Instant::now();
+    let lanes = scheduler.lock();
+    backlog::lock_wait(asked.elapsed());
+    lanes
+}
+
+/// PedroVodka: the queue wait after which a worker raises its priority
+/// (`LARP_DSTORAGE_BOOST`): unset, `0` or `off` never; `1` or `on` after
+/// [`BOOST_DEFAULT_MS`]; another number, after that many milliseconds.
+fn boost_after(asked: Option<&str>) -> Option<std::time::Duration> {
+    let ms = match asked.map(str::trim) {
+        None | Some("") => return None,
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" => return None,
+        Some(v) if v.eq_ignore_ascii_case("on") || v == "1" => BOOST_DEFAULT_MS,
+        Some(v) => v.parse::<u64>().ok()?.clamp(2, 10_000),
+    };
+    Some(std::time::Duration::from_millis(ms))
+}
+
+const BOOST_DEFAULT_MS: u64 = 50;
+/// `THREAD_PRIORITY_ABOVE_NORMAL`: the title threads' cap on <=12-thread
+/// hosts, so a boosted worker competes with them as an equal.
+const BOOST_PRIORITY: i32 = 1;
+
+/// A worker's adaptive priority. Reads waiting in the queue longer than the
+/// threshold mean the workers fall behind (driving fast, the CPU busy with
+/// the title): the worker runs at [`BOOST_PRIORITY`] until it takes a read
+/// that waited under a fifth of the threshold or finds the queue empty, then
+/// returns to its own priority. A fixed higher priority
+/// (`LARP_DSTORAGE_PRIORITY=match`) cut the queue wait by 70% in testing but
+/// cost smoothness all the time; this pays only during the bursts.
+struct Boost {
+    after: Option<std::time::Duration>,
+    base: i32,
+    on: bool,
+}
+
+impl Boost {
+    fn new(after: Option<std::time::Duration>) -> Boost {
+        #[cfg(windows)]
+        // SAFETY: the pseudo-handle refers to this thread.
+        let base = unsafe {
+            windows_sys::Win32::System::Threading::GetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+            )
+        };
+        #[cfg(not(windows))]
+        let base = 0;
+        Boost { after, base, on: false }
+    }
+
+    fn took(&mut self, waited: std::time::Duration) {
+        let Some(after) = self.after else { return };
+        if !self.on && waited >= after && self.base < BOOST_PRIORITY {
+            self.set(BOOST_PRIORITY);
+            self.on = true;
+            backlog::boosted();
+        } else if self.on && waited < after / 5 {
+            self.idle();
+        }
+        if self.on {
+            backlog::boosted_read();
+        }
+    }
+
+    fn idle(&mut self) {
+        if self.on {
+            self.set(self.base);
+            self.on = false;
+        }
+    }
+
+    fn set(&self, priority: i32) {
+        #[cfg(windows)]
+        // SAFETY: the pseudo-handle refers to this thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                priority,
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = priority;
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 /// `burst` workers only wake under backlog or high-priority contention so
 /// light streaming keeps primary-only CPU usage ([`burst_priority`]).
@@ -764,21 +854,24 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
             tracing::warn!(priority, burst, %error, "dstorage: setting worker priority failed");
         }
     }
-    let mut lanes = scheduler.lock();
+    let mut boost = Boost::new(boost_after(std::env::var("LARP_DSTORAGE_BOOST").ok().as_deref()));
+    let mut lanes = timed_lock(scheduler);
     loop {
         let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
+            boost.idle();
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
         stats::started(job.queued);
         let waited = job.queued.elapsed();
+        boost.took(waited);
         let running = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
+            let mut lanes = timed_lock(scheduler);
             lanes.release_staging(&mut job);
             scheduler.wake_staging(&mut lanes);
         }
@@ -797,7 +890,7 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         job.request.release_file();
         backlog::ran(waited, running.elapsed());
         backlog::report();
-        lanes = scheduler.lock();
+        lanes = timed_lock(scheduler);
         lanes.finish(&job, result.map(drop));
         scheduler.wake_staging(&mut lanes);
         if lanes.finished_waiters > 0 {
@@ -1205,12 +1298,19 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     };
     let end = at.saturating_add(len.max(1));
     let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
+    let asked = std::time::Instant::now();
     let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
+    let locked = asked.elapsed();
+    let found = lanes.lanes.values().any(|l| {
         l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
             || l.reads.iter().any(|r| meets(r.1.address_destination()))
             || l.running.values().any(|&d| meets(d))
-    })
+    });
+    let held = asked.elapsed().saturating_sub(locked);
+    let queued: usize = lanes.lanes.values().map(|l| l.reads.len() + l.unsubmitted.len()).sum();
+    drop(lanes);
+    backlog::in_flight_check(locked, held, queued);
+    found
 }
 
 // Request options.
@@ -1901,6 +2001,18 @@ mod queue_tests {
                 assert_eq!(worker_priority(Some(asked), || translators), translators.max(0));
             }
         }
+    }
+
+    #[test]
+    fn boost_is_off_unless_asked() {
+        use std::time::Duration;
+        for asked in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("soon")] {
+            assert_eq!(boost_after(asked), None);
+        }
+        assert_eq!(boost_after(Some("1")), Some(Duration::from_millis(BOOST_DEFAULT_MS)));
+        assert_eq!(boost_after(Some(" on ")), Some(Duration::from_millis(BOOST_DEFAULT_MS)));
+        assert_eq!(boost_after(Some("120")), Some(Duration::from_millis(120)));
+        assert_eq!(boost_after(Some("99999")), Some(Duration::from_millis(10_000)));
     }
 
     #[test]

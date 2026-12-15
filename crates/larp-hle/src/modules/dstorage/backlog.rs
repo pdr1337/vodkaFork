@@ -27,6 +27,13 @@
 //!   read-ahead threads' reads into the file cache (`super::readahead`).
 //!   When it works, `disk_avg_ms` (the workers' own reads) falls toward a
 //!   memory copy and the queue wait with it.
+//! - `lock_wait_ms`, `lock_wait_max_ms`: the workers' total and longest wait
+//!   for the scheduler's lock over the period.
+//! - `checks`, `check_wait_ms`, `check_held_ms`, `check_held_max_ms`,
+//!   `check_queued_avg`: the pager's in-flight checks, which walk every
+//!   queued read with the lock held: how many, their total wait for the
+//!   lock and time holding it, the longest hold, and the reads they walked.
+//! - `boosts`, `boosted_reads`: adaptive priority (`LARP_DSTORAGE_BOOST`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -57,6 +64,21 @@ static AHEAD_READS: AtomicU64 = AtomicU64::new(0);
 static AHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static AHEAD_US: AtomicU64 = AtomicU64::new(0);
 static AHEAD_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Workers' waits for the scheduler's lock, in microseconds.
+static LOCK_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static LOCK_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// The pager's in-flight checks (`super::destination_in_flight`): count,
+/// their wait for the lock and the time they held it walking the queue, and
+/// the reads queued they walked.
+static CHECKS: AtomicU64 = AtomicU64::new(0);
+static CHECK_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static CHECK_HELD_US: AtomicU64 = AtomicU64::new(0);
+static CHECK_HELD_MAX_US: AtomicU64 = AtomicU64::new(0);
+static CHECK_QUEUED: AtomicU64 = AtomicU64::new(0);
+/// Adaptive priority (`super::Boost`): times a worker raised its priority,
+/// and reads run raised.
+static BOOSTS: AtomicU64 = AtomicU64::new(0);
+static BOOSTED_READS: AtomicU64 = AtomicU64::new(0);
 /// Workers started (primary and overflow).
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 /// The staging limit in force, for the line.
@@ -118,6 +140,34 @@ pub(super) fn readahead(time: Duration, bytes: usize) {
     AHEAD_READS.fetch_add(1, Relaxed);
     AHEAD_BYTES.fetch_add(bytes as u64, Relaxed);
     AHEAD_US.fetch_add(micros(time), Relaxed);
+}
+
+/// A worker waited `time` for the scheduler's lock.
+pub(super) fn lock_wait(time: Duration) {
+    let time = micros(time);
+    LOCK_WAIT_US.fetch_add(time, Relaxed);
+    LOCK_WAIT_MAX_US.fetch_max(time, Relaxed);
+}
+
+/// An in-flight check waited `wait` for the lock and held it `held` over
+/// `queued` reads.
+pub(super) fn in_flight_check(wait: Duration, held: Duration, queued: usize) {
+    let held = micros(held);
+    CHECKS.fetch_add(1, Relaxed);
+    CHECK_WAIT_US.fetch_add(micros(wait), Relaxed);
+    CHECK_HELD_US.fetch_add(held, Relaxed);
+    CHECK_HELD_MAX_US.fetch_max(held, Relaxed);
+    CHECK_QUEUED.fetch_add(queued as u64, Relaxed);
+}
+
+/// A worker raised its priority.
+pub(super) fn boosted() {
+    BOOSTS.fetch_add(1, Relaxed);
+}
+
+/// A worker ran a read raised.
+pub(super) fn boosted_read() {
+    BOOSTED_READS.fetch_add(1, Relaxed);
 }
 
 /// A read-ahead hint was dropped (its queue was full).
@@ -196,6 +246,15 @@ pub(super) fn report() {
     let ahead_bytes = AHEAD_BYTES.swap(0, Relaxed);
     let ahead_us = AHEAD_US.swap(0, Relaxed);
     let ahead_dropped = AHEAD_DROPPED.swap(0, Relaxed);
+    let lock_wait_us = LOCK_WAIT_US.swap(0, Relaxed);
+    let lock_wait_max_us = LOCK_WAIT_MAX_US.swap(0, Relaxed);
+    let checks = CHECKS.swap(0, Relaxed);
+    let check_wait_us = CHECK_WAIT_US.swap(0, Relaxed);
+    let check_held_us = CHECK_HELD_US.swap(0, Relaxed);
+    let check_held_max_us = CHECK_HELD_MAX_US.swap(0, Relaxed);
+    let check_queued = CHECK_QUEUED.swap(0, Relaxed);
+    let boosts = BOOSTS.swap(0, Relaxed);
+    let boosted_reads = BOOSTED_READS.swap(0, Relaxed);
     if reads == 0 {
         return;
     }
@@ -222,6 +281,15 @@ pub(super) fn report() {
         ahead_mb = ahead_bytes >> 20,
         ahead_avg_ms = avg_ms(ahead_us, ahead_reads),
         ahead_dropped,
+        lock_wait_ms = ms(lock_wait_us),
+        lock_wait_max_ms = ms(lock_wait_max_us),
+        checks,
+        check_wait_ms = ms(check_wait_us),
+        check_held_ms = ms(check_held_us),
+        check_held_max_ms = ms(check_held_max_us),
+        check_queued_avg = check_queued.checked_div(checks).unwrap_or(0),
+        boosts,
+        boosted_reads,
         "dstorage: backlog (LARP_DSTORAGE_BACKLOG_LOG=0 hides this)"
     );
 }

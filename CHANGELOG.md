@@ -9,6 +9,9 @@
 
 - Read queued file reads ahead into the system's file cache with 8 read-ahead threads. Workers read one request at a time, which kept the SSD at a queue depth of 2 to 4. Driving fast, a few thousand ~30 KB reads arrived at once and waited 230 ms on average (up to 1.6 s). The read-ahead threads spend nearly all their time blocked on the disk, so they raise the queue depth without competing for the CPU the way extra workers did. Set `LARP_DSTORAGE_READAHEAD=0` to turn it off, or a number (1 to 32) to choose the threads. The backlog line adds queue wait, run time, disk time, worker busy share and read-ahead counts.
 
+- Add opt-in adaptive priority for streaming workers (`LARP_DSTORAGE_BOOST=1`, or a threshold in milliseconds). A worker that takes a read which waited 50 ms or more runs above normal priority. It returns to normal priority when reads wait under a fifth of the threshold or the queue empties. A fixed `LARP_DSTORAGE_PRIORITY=match` cut the queue wait by about 70% in testing, but it cost smoothness all the time.
+- The backlog line adds the workers' waits for the scheduler's lock and the pager's in-flight checks. Each check walks every queued read with the lock held. The line reports their count, lock wait and hold time, longest hold and queue length walked, plus adaptive-priority counts.
+
 ### Diagnostics (PedroVodka)
 - Press F11 in the game to mark the start and end of a test run in the log (`pedrovodka: bench start` / `bench end`, each confirmed by a system sound). Set `LARP_BENCH_KEY=0` to turn this off.
 - Log a `pedrovodka: cpu` line every 5 seconds: logical cores kept busy by each thread group (title, translators, recorders, streaming, textures, pipelines, audio, driver, layer, other) and the five busiest threads. Set `LARP_CPU_LOG=0` to turn this off.
