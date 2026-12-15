@@ -7,6 +7,8 @@
 - Run the overflow streaming workers on 6C/12T and smaller CPUs at normal priority. At below-normal priority they barely ran on CPU-bound systems, which is exactly when the backlog that wakes them builds up. Set `LARP_DSTORAGE_BURST_PRIORITY=below` to restore the v0.7.3 behavior.
 - Log a `dstorage: backlog` line every 10 seconds while reads run: reads started, overflow-worker reads, staging waits, peak queue depth and peak staging. Many staging waits or a high peak queue while driving show that streaming is falling behind. Set `LARP_DSTORAGE_BACKLOG_LOG=0` to hide the line.
 
+- Read queued file reads ahead into the system's file cache with 8 read-ahead threads. Workers read one request at a time, which kept the SSD at a queue depth of 2 to 4. Driving fast, a few thousand ~30 KB reads arrived at once and waited 230 ms on average (up to 1.6 s). The read-ahead threads spend nearly all their time blocked on the disk, so they raise the queue depth without competing for the CPU the way extra workers did. Set `LARP_DSTORAGE_READAHEAD=0` to turn it off, or a number (1 to 32) to choose the threads. The backlog line adds queue wait, run time, disk time, worker busy share and read-ahead counts.
+
 ### Diagnostics (PedroVodka)
 - Press F11 in the game to mark the start and end of a test run in the log (`pedrovodka: bench start` / `bench end`, each confirmed by a system sound). Set `LARP_BENCH_KEY=0` to turn this off.
 - Log a `pedrovodka: cpu` line every 5 seconds: logical cores kept busy by each thread group (title, translators, recorders, streaming, textures, pipelines, audio, driver, layer, other) and the five busiest threads. Set `LARP_CPU_LOG=0` to turn this off.

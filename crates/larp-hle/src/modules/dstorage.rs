@@ -35,6 +35,7 @@ use larp_gpu::mips::Destination;
 
 mod backlog;
 mod inflate_cache;
+mod readahead;
 mod scratch;
 mod stats;
 mod store;
@@ -976,7 +977,10 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    readahead::hint(&request);
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));

@@ -102,6 +102,7 @@ function New-Bucket {
         Reads = 0; Burst = 0; Waits = 0; PeakQueued = 0; PeakStaged = 0; Staging = $null; Backlog = 0
         Timed = 0; WaitMsSum = 0.0; WaitMax = 0.0; SlowWaits = 0; RunMsSum = 0.0; RunMax = 0.0
         DiskReads = 0; DiskMb = 0; DiskMsSum = 0.0; DiskMax = 0.0; BusySum = 0.0
+        AheadReads = 0; AheadMb = 0; AheadMsSum = 0.0; AheadDropped = 0; AheadLines = 0
         Cpu = @{}; CpuLines = 0
         Seconds = 0.0
     }
@@ -153,6 +154,14 @@ function Add-Line($Bucket, [string]$Line) {
             $Bucket.DiskMsSum += [double](Get-Field $Line 'disk_avg_ms') * $diskReads
             $Bucket.DiskMax = [math]::Max($Bucket.DiskMax, [double](Get-Field $Line 'disk_max_ms'))
             $Bucket.BusySum += [double](Get-Field $Line 'busy_pct')
+        }
+        $aheadReads = Get-Field $Line 'ahead_reads'
+        if ($null -ne $aheadReads) {
+            $Bucket.AheadLines++
+            $Bucket.AheadReads += $aheadReads
+            $Bucket.AheadMb += [double](Get-Field $Line 'ahead_mb')
+            $Bucket.AheadMsSum += [double](Get-Field $Line 'ahead_avg_ms') * $aheadReads
+            $Bucket.AheadDropped += [double](Get-Field $Line 'ahead_dropped')
         }
     } elseif ($Line -match 'pedrovodka: cpu') {
         $Bucket.CpuLines++
@@ -236,6 +245,9 @@ function Get-Rows($Bucket) {
             $rows['Streaming: espera na fila (ms)'] = 'media {0}, max {1}, acima de 100 ms: {2}' -f (Format-Number ($Bucket.WaitMsSum / $reads) '0.00'), (Format-Number $Bucket.WaitMax), (Format-Number $Bucket.SlowWaits '0')
             $rows['Streaming: execucao (ms)'] = 'media {0}, max {1}; leitores ocupados {2}%' -f (Format-Number ($Bucket.RunMsSum / $reads) '0.00'), (Format-Number $Bucket.RunMax), (Format-Number ($Bucket.BusySum / $Bucket.Timed) '0')
             $rows['Streaming: disco (SSD)'] = '{0} leituras, {1} MB; media {2} ms, max {3} ms' -f (Format-Number $Bucket.DiskReads '0'), (Format-Number $Bucket.DiskMb '0'), (Format-Number ($Bucket.DiskMsSum / [math]::Max($Bucket.DiskReads, 1)) '0.00'), (Format-Number $Bucket.DiskMax)
+        }
+        if ($Bucket.AheadLines -gt 0) {
+            $rows['Streaming: leitura antecipada'] = '{0} leituras, {1} MB; media {2} ms; descartadas {3}' -f (Format-Number $Bucket.AheadReads '0'), (Format-Number $Bucket.AheadMb '0'), (Format-Number ($Bucket.AheadMsSum / [math]::Max($Bucket.AheadReads, 1)) '0.00'), (Format-Number $Bucket.AheadDropped '0')
         }
     } else {
         $rows['Streaming'] = '- (sem linhas dstorage: backlog)'

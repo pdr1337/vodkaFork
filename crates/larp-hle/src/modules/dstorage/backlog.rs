@@ -23,6 +23,10 @@
 //!   spent running reads. Near 100 with a long wait: each read costs too
 //!   much (or the CPU gives the workers too little time). Low with a long
 //!   wait: the reads are held back elsewhere.
+//! - `ahead_reads`, `ahead_mb`, `ahead_avg_ms`, `ahead_dropped`: the
+//!   read-ahead threads' reads into the file cache (`super::readahead`).
+//!   When it works, `disk_avg_ms` (the workers' own reads) falls toward a
+//!   memory copy and the queue wait with it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -48,6 +52,11 @@ static DISK_READS: AtomicU64 = AtomicU64::new(0);
 static DISK_BYTES: AtomicU64 = AtomicU64::new(0);
 static DISK_US: AtomicU64 = AtomicU64::new(0);
 static DISK_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// Read-ahead (`super::readahead`): reads done, bytes, time; hints dropped.
+static AHEAD_READS: AtomicU64 = AtomicU64::new(0);
+static AHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static AHEAD_US: AtomicU64 = AtomicU64::new(0);
+static AHEAD_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Workers started (primary and overflow).
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 /// The staging limit in force, for the line.
@@ -102,6 +111,18 @@ pub(super) fn disk(time: Duration, bytes: usize) {
     DISK_BYTES.fetch_add(bytes as u64, Relaxed);
     DISK_US.fetch_add(time, Relaxed);
     DISK_MAX_US.fetch_max(time, Relaxed);
+}
+
+/// A read-ahead of `bytes` took `time`.
+pub(super) fn readahead(time: Duration, bytes: usize) {
+    AHEAD_READS.fetch_add(1, Relaxed);
+    AHEAD_BYTES.fetch_add(bytes as u64, Relaxed);
+    AHEAD_US.fetch_add(micros(time), Relaxed);
+}
+
+/// A read-ahead hint was dropped (its queue was full).
+pub(super) fn readahead_dropped() {
+    AHEAD_DROPPED.fetch_add(1, Relaxed);
 }
 
 /// The workers that started.
@@ -171,6 +192,10 @@ pub(super) fn report() {
     let disk_bytes = DISK_BYTES.swap(0, Relaxed);
     let disk_us = DISK_US.swap(0, Relaxed);
     let disk_max_us = DISK_MAX_US.swap(0, Relaxed);
+    let ahead_reads = AHEAD_READS.swap(0, Relaxed);
+    let ahead_bytes = AHEAD_BYTES.swap(0, Relaxed);
+    let ahead_us = AHEAD_US.swap(0, Relaxed);
+    let ahead_dropped = AHEAD_DROPPED.swap(0, Relaxed);
     if reads == 0 {
         return;
     }
@@ -193,6 +218,10 @@ pub(super) fn report() {
         disk_max_ms = ms(disk_max_us),
         workers,
         busy_pct = busy_pct(run_us, workers, period_us),
+        ahead_reads,
+        ahead_mb = ahead_bytes >> 20,
+        ahead_avg_ms = avg_ms(ahead_us, ahead_reads),
+        ahead_dropped,
         "dstorage: backlog (LARP_DSTORAGE_BACKLOG_LOG=0 hides this)"
     );
 }
